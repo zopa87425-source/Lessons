@@ -1,0 +1,333 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_X'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.lessons"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.lessons"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_X
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_X'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="true"
+                  android:label="Уроки"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".LessonWidget" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+          </manifest>
+          EOF_X
+          mkdir -p app/src/main/java/com/example/lessons
+          cat > app/src/main/java/com/example/lessons/LessonWidget.kt <<'EOF_X'
+          package com.example.lessons
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.widget.RemoteViews
+          import java.util.Calendar
+
+          class LessonWidget : AppWidgetProvider() {
+              override fun onUpdate(c: Context, m: AppWidgetManager, ids: IntArray) = refresh(c)
+
+              override fun onReceive(c: Context, i: Intent) {
+                  super.onReceive(c, i)
+                  if (i.action == "UPD") refresh(c)
+              }
+
+              companion object {
+                  fun refresh(c: Context) {
+                      val m = AppWidgetManager.getInstance(c)
+                      val ids = m.getAppWidgetIds(ComponentName(c, LessonWidget::class.java))
+                      val p = Sched.pick(Sched.parse(Sched.load(c)))
+                      val v = RemoteViews(c.packageName, R.layout.widget)
+                      val cal = Calendar.getInstance()
+                      if (p == null) {
+                          v.setTextViewText(R.id.kind, "УРОКИ")
+                          v.setTextViewText(R.id.name, "Расписание пустое")
+                          v.setTextViewText(R.id.room, "")
+                          v.setTextViewText(R.id.time, "")
+                          v.setTextViewText(R.id.sub, "")
+                          v.setTextViewText(R.id.next, "")
+                          cal.add(Calendar.DAY_OF_YEAR, 1); cal.set(Calendar.HOUR_OF_DAY, 0); cal.set(Calendar.MINUTE, 1)
+                      } else {
+                          val x = p.L[p.i]
+                          v.setTextViewText(R.id.kind, if (p.on) "СЕЙЧАС ИДЁТ" else "СЛЕДУЮЩИЙ УРОК")
+                          v.setTextViewText(R.id.name, "${Sched.icon(x.n)} ${x.n}")
+                          v.setTextViewText(R.id.room, "каб. ${x.r}")
+                          v.setTextViewText(R.id.time, "${Sched.f(x.s)} – ${Sched.f(x.e)}")
+                          v.setTextViewText(R.id.sub, when {
+                              p.on -> "Идёт до ${Sched.f(x.e)}"
+                              p.off == 0 -> "Сегодня"
+                              p.off == 1 -> "Завтра"
+                              else -> Sched.DN[p.day]
+                          })
+                          val nx = p.L.drop(p.i + 1).take(3)
+                          v.setTextViewText(R.id.next, if (nx.isEmpty()) "Больше уроков нет" else
+                              nx.joinToString("\n\n") { "${Sched.icon(it.n)} ${it.n}\n${Sched.f(it.s)} · каб. ${it.r}" })
+                          if (p.off == 0) {
+                              val t = if (p.on) x.e else x.s
+                              cal.set(Calendar.HOUR_OF_DAY, t / 60); cal.set(Calendar.MINUTE, t % 60)
+                          } else {
+                              cal.add(Calendar.DAY_OF_YEAR, 1); cal.set(Calendar.HOUR_OF_DAY, 0); cal.set(Calendar.MINUTE, 1)
+                          }
+                      }
+                      cal.set(Calendar.SECOND, 0); cal.set(Calendar.MILLISECOND, 0)
+                      val open = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                      v.setOnClickPendingIntent(R.id.root, open)
+                      for (id in ids) m.updateAppWidget(id, v)
+                      val upd = PendingIntent.getBroadcast(
+                          c, 1, Intent(c, LessonWidget::class.java).setAction("UPD"),
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager).set(AlarmManager.RTC, cal.timeInMillis, upd)
+                  }
+              }
+          }
+          EOF_X
+          mkdir -p app/src/main/java/com/example/lessons
+          cat > app/src/main/java/com/example/lessons/MainActivity.kt <<'EOF_X'
+          package com.example.lessons
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 64, 32, 32) }
+                  val h = TextView(this).apply {
+                      text = "День (Пн, Вт, Ср, Чт, Пт, Сб, Вс), ниже уроки:\nПредмет | кабинет | начало-конец"
+                      textSize = 14f
+                  }
+                  val e = EditText(this).apply {
+                      setText(Sched.load(this@MainActivity)); gravity = Gravity.TOP; minLines = 15; textSize = 15f
+                  }
+                  val s = Button(this).apply {
+                      text = "Сохранить"
+                      setOnClickListener {
+                          Sched.save(this@MainActivity, e.text.toString())
+                          LessonWidget.refresh(this@MainActivity)
+                          Toast.makeText(this@MainActivity, "Сохранено", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  l.addView(h); l.addView(e); l.addView(s)
+                  setContentView(ScrollView(this).apply { addView(l) })
+              }
+          }
+          EOF_X
+          mkdir -p app/src/main/java/com/example/lessons
+          cat > app/src/main/java/com/example/lessons/Sched.kt <<'EOF_X'
+          package com.example.lessons
+
+          import android.content.Context
+          import java.util.Calendar
+
+          data class Lesson(val n: String, val r: String, val s: Int, val e: Int)
+          class Pick(val day: Int, val off: Int, val L: List<Lesson>, val i: Int, val on: Boolean)
+
+          object Sched {
+              private const val BASE = "История | 55 | 8:30-9:10\nАлгебра | 3 | 9:20-10:00\nИЗО | 30 | 10:20-11:00\n" +
+                  "Английский | 46, 58, 18 | 11:20-12:00\nФизика | 21 | 12:20-13:00\nЛитература | 12 | 13:20-14:00"
+              val DEF = listOf("Пн", "Вт", "Ср", "Чт", "Пт").joinToString("\n") { "$it\n$BASE" }
+              val DN = listOf("Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб")
+
+              fun load(c: Context): String = c.getSharedPreferences("s", 0).getString("t", DEF) ?: DEF
+              fun save(c: Context, t: String) = c.getSharedPreferences("s", 0).edit().putString("t", t).apply()
+
+              fun tm(s: String): Int {
+                  val m = Regex("(\\d{1,2}):(\\d{2})").find(s) ?: return 0
+                  return m.groupValues[1].toInt() * 60 + m.groupValues[2].toInt()
+              }
+              fun f(m: Int) = "${m / 60}:${"%02d".format(m % 60)}"
+
+              fun parse(t: String): List<List<Lesson>> {
+                  val S = List(7) { mutableListOf<Lesson>() }
+                  var cur = -1
+                  for (raw in t.lines()) {
+                      val l = raw.trim()
+                      if (l.isEmpty()) continue
+                      val di = DN.indexOf(l.take(2))
+                      if (l.length <= 3 && di >= 0) { cur = di; continue }
+                      if (cur < 0) continue
+                      val p = l.split("|")
+                      if (p.size < 3) continue
+                      val r = p[2].split("-", "–")
+                      S[cur].add(Lesson(p[0].trim(), p[1].trim(), tm(r[0]), tm(r.getOrElse(1) { "0:00" })))
+                  }
+                  return S.map { d -> d.sortedBy { it.s } }
+              }
+
+              fun pick(S: List<List<Lesson>>): Pick? {
+                  val c = Calendar.getInstance()
+                  val now = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE)
+                  val d = c.get(Calendar.DAY_OF_WEEK) - 1
+                  for (o in 0..7) {
+                      val L = S[(d + o) % 7]
+                      if (L.isEmpty()) continue
+                      if (o == 0) {
+                          val i = L.indexOfFirst { it.e > now }
+                          if (i >= 0) return Pick((d + o) % 7, o, L, i, L[i].s <= now)
+                      } else return Pick((d + o) % 7, o, L, 0, false)
+                  }
+                  return null
+              }
+
+              fun icon(n: String): String {
+                  val s = n.lowercase()
+                  val m = listOf(
+                      "физкульт|физ-ра|спорт" to "⚽", "истор" to "🏛", "алгебр|матем|геометр" to "➗",
+                      "изо|рисов" to "🎨", "англ" to "🇬🇧", "немец" to "🇩🇪", "русск|литер" to "📖",
+                      "физик" to "⚡", "хими" to "🧪", "биолог" to "🌿", "географ" to "🌍",
+                      "информ" to "💻", "музык" to "🎵", "обж" to "🦺"
+                  )
+                  return m.firstOrNull { Regex(it.first).containsMatchIn(s) }?.second ?: "📘"
+              }
+          }
+          EOF_X
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg.xml <<'EOF_X'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:angle="315" android:startColor="#C98A1B" android:endColor="#8A5A14" />
+              <corners android:radius="26dp" />
+          </shape>
+          EOF_X
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/side.xml <<'EOF_X'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#2BFFFFFF" />
+              <corners android:radius="16dp" />
+          </shape>
+          EOF_X
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/widget.xml <<'EOF_X'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/bg"
+              android:orientation="horizontal"
+              android:padding="14dp">
+
+              <LinearLayout
+                  android:layout_width="0dp"
+                  android:layout_height="match_parent"
+                  android:layout_weight="5"
+                  android:orientation="vertical">
+                  <TextView android:id="@+id/kind" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:textColor="#D9FFFFFF" android:textSize="11sp" android:textStyle="bold" />
+                  <TextView android:id="@+id/name" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp" android:textColor="#FFFFFF" android:textSize="18sp" android:textStyle="bold" />
+                  <TextView android:id="@+id/room" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:textColor="#D9FFFFFF" android:textSize="12sp" />
+                  <TextView android:id="@+id/time" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_marginTop="10dp" android:textColor="#FFFFFF" android:textSize="28sp" android:textStyle="bold" />
+                  <TextView android:id="@+id/sub" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:textColor="#E6FFFFFF" android:textSize="15sp" android:textStyle="bold" />
+              </LinearLayout>
+
+              <LinearLayout
+                  android:layout_width="0dp"
+                  android:layout_height="match_parent"
+                  android:layout_marginStart="10dp"
+                  android:layout_weight="4"
+                  android:background="@drawable/side"
+                  android:orientation="vertical"
+                  android:padding="10dp">
+                  <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="ДАЛЬШЕ" android:textColor="#D9FFFFFF" android:textSize="11sp" android:textStyle="bold" />
+                  <TextView android:id="@+id/next" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp" android:textColor="#FFFFFF" android:textSize="12sp" />
+              </LinearLayout>
+          </LinearLayout>
+          EOF_X
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/widget_info.xml <<'EOF_X'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:initialLayout="@layout/widget"
+              android:minWidth="250dp"
+              android:minHeight="110dp"
+              android:resizeMode="horizontal|vertical"
+              android:targetCellWidth="4"
+              android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000" />
+          EOF_X
+          mkdir -p .
+          cat > build.gradle.kts <<'EOF_X'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_X
+          mkdir -p .
+          cat > gradle.properties <<'EOF_X'
+          org.gradle.jvmargs=-Xmx2g
+          EOF_X
+          mkdir -p .
+          cat > settings.gradle.kts <<'EOF_X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Lessons"
+          include(":app")
+          EOF_X
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lessons-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
